@@ -1,12 +1,13 @@
-name: re:zarape mint alerts
+name: re:zarape mint tools
+
+# Live mint alerts run on Netlify every minute (netlify/functions/zarape-mints.mjs).
+# This workflow is only for manual jobs: previewing a zarape, or posting a mint that was missed.
 
 on:
-  schedule:
-    - cron: '*/5 * * * *'   # GitHub runs this roughly every 5 minutes (often a little later)
   workflow_dispatch:
     inputs:
       test_token_id:
-        description: 'Preview one zarape by token id (leave empty for a normal check)'
+        description: 'Preview one zarape by token id'
         required: false
         default: ''
       send_test:
@@ -20,17 +21,18 @@ on:
 
 permissions:
   contents: read
-  actions: write   # lets the keep-alive step re-enable this schedule
-
-concurrency:
-  group: zarape-mints
-  cancel-in-progress: false
 
 jobs:
-  watch:
+  run:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Check inputs
+        if: ${{ !inputs.test_token_id && !inputs.repost_token_id }}
+        run: |
+          echo "Fill in test_token_id or repost_token_id. Live alerts run on Netlify."
+          exit 1
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
@@ -40,30 +42,14 @@ jobs:
 
       - run: npm ci
 
-      - name: Restore state
-        if: ${{ !inputs.test_token_id && !inputs.repost_token_id }}
-        uses: actions/cache/restore@v4
-        with:
-          path: state
-          key: zarape-state-${{ github.run_id }}
-          restore-keys: zarape-state-
-
-      - name: Check for new mints
+      - name: Run
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           BASE_RPC_URL: ${{ secrets.BASE_RPC_URL }}
           TEST_TOKEN_ID: ${{ inputs.test_token_id }}
           SEND_TEST: ${{ inputs.send_test }}
           REPOST_TOKEN_ID: ${{ inputs.repost_token_id }}
-          START_BLOCK: '67152382'   # just after re:zarape #6; the first automatic check starts here
         run: node mint-alert.mjs
-
-      - name: Save state
-        if: ${{ always() && !inputs.test_token_id && !inputs.repost_token_id && hashFiles('state/state.json') != '' }}
-        uses: actions/cache/save@v4
-        with:
-          path: state
-          key: zarape-state-${{ github.run_id }}
 
       - name: Upload preview
         if: ${{ inputs.test_token_id }}
@@ -71,14 +57,3 @@ jobs:
         with:
           name: zarape-preview
           path: out
-
-      # GitHub pauses schedules in public repos after 60 days without activity.
-      # Re-enabling once a week keeps the alerts running.
-      - name: Keep schedule alive
-        if: ${{ github.event_name == 'schedule' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ "$(date -u +%u%H)" = "100" ]; then   # Mondays, 00:00-00:59 UTC
-            gh api -X PUT "repos/${{ github.repository }}/actions/workflows/mint-alerts.yml/enable"
-          fi
