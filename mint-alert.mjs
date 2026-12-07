@@ -16,9 +16,11 @@ const TEST_TOKEN = (process.env.TEST_TOKEN_ID || '').trim();
 const SEND_TEST = process.env.SEND_TEST === 'true';
 const OPENSEA_SLUG = process.env.OPENSEA_SLUG || 're-zarape';
 
+// Base makes a block every 0.2 seconds (~18,000 an hour).
 const LOG_CHUNK = 10_000;          // blocks per eth_getLogs call
-const FIRST_RUN_LOOKBACK = 0;      // first run starts at the current block: never backfills old mints
-const MAX_LOOKBACK = 302_400;      // ~7 days; caps catch-up after a long outage
+const START_BLOCK = Number(process.env.START_BLOCK || 0); // first run starts here (else at the current block)
+const MAX_LOOKBACK = 3_024_000;    // ~7 days; caps catch-up after a long outage
+const REPOST_TOKEN = (process.env.REPOST_TOKEN_ID || '').trim();
 const CONFIRMATIONS = 2;
 const MAX_POSTS_PER_RUN = 25;
 const IMAGE_WIDTH = 800;           // 1200x2000 art -> 800x1333 PNG
@@ -232,9 +234,10 @@ function saveState(state) {
   fs.writeFileSync(STATE_FILE, JSON.stringify(state));
 }
 
-async function rebuildTierCounts(upTo) {
+async function rebuildTierCounts(upTo, skip = new Set()) {
   const counts = {};
   for (let id = 1; id <= upTo; id++) {
+    if (skip.has(id)) continue;
     try {
       const tier = attrs(await getMetadata(id)).map.Tier;
       if (tier) counts[tier] = (counts[tier] || 0) + 1;
@@ -262,6 +265,59 @@ async function testMode() {
   }
 }
 
+// Builds and sends the real post for one mint log. `logs` must include the mint tx's other
+// Transfer logs (to find the buyer the relay forwarded to) and its other mints (to split the price).
+async function postMint(m, logs, tierCount, supply, caches) {
+  const forward = logs.find((l) => l.transactionHash === m.transactionHash && l.topics[1] !== ZERO_TOPIC && Number(BigInt(l.topics[3])) === m.tokenId);
+  const collector = topicToAddress((forward || m).topics[2]);
+
+  if (!caches.tx.has(m.transactionHash)) {
+    const tx = await rpc('eth_getTransactionByHash', [m.transactionHash]);
+    const count = logs.filter((l) => l.transactionHash === m.transactionHash && l.topics[1] === ZERO_TOPIC).length || 1;
+    caches.tx.set(m.transactionHash, { value: BigInt(tx.value), count });
+  }
+  if (!caches.block.has(m.block)) {
+    const b = await rpc('eth_getBlockByNumber', [hex(m.block), false]);
+    caches.block.set(m.block, Number(BigInt(b.timestamp)));
+  }
+  const { value, count } = caches.tx.get(m.transactionHash);
+
+  const meta = await getMetadata(m.tokenId);
+  const holdings = await balanceOf(collector);
+  const post = buildPost({
+    tokenId: m.tokenId, meta, collector, holdings,
+    pricePaid: value / BigInt(count), supply, tierCount,
+    txHash: m.transactionHash, timestamp: caches.block.get(m.block), test: false,
+  });
+  await send(post, renderPng(meta));
+  console.log(`posted #${m.tokenId}`);
+}
+
+const toMint = (l) => ({ ...l, tokenId: Number(BigInt(l.topics[3])), block: Number(BigInt(l.blockNumber)) });
+
+// Posts one already-minted zarape exactly like a live mint (for a mint the bot missed).
+async function repostMode() {
+  if (!WEBHOOK) throw new Error('DISCORD_WEBHOOK_URL secret is not set');
+  const tokenId = Number(REPOST_TOKEN);
+  const head = Number(BigInt(await rpc('eth_blockNumber', [])));
+
+  let mintLog = null;
+  for (let end = head; end > head - MAX_LOOKBACK && !mintLog; end -= LOG_CHUNK) {
+    const found = await rpc('eth_getLogs', [{ address: CONTRACT, topics: [TRANSFER_TOPIC, ZERO_TOPIC, null, '0x' + pad32(tokenId)], fromBlock: hex(Math.max(end - LOG_CHUNK + 1, 0)), toBlock: hex(end) }]);
+    mintLog = found[0] || null;
+  }
+  if (!mintLog) throw new Error(`no mint found for #${tokenId} in the last ~7 days`);
+
+  const receipt = await rpc('eth_getTransactionReceipt', [mintLog.transactionHash]);
+  const txLogs = receipt.logs.filter((l) => l.address.toLowerCase() === CONTRACT && l.topics[0] === TRANSFER_TOPIC);
+
+  const tier = attrs(await getMetadata(tokenId)).map.Tier;
+  const before = await rebuildTierCounts(tokenId - 1);
+  const tierCount = tier ? (before[tier] || 0) + 1 : null;
+
+  await postMint(toMint(mintLog), txLogs, tierCount, await totalSupply(), { tx: new Map(), block: new Map() });
+}
+
 async function watchMode() {
   if (!WEBHOOK) throw new Error('DISCORD_WEBHOOK_URL secret is not set');
 
@@ -269,10 +325,9 @@ async function watchMode() {
   let state = loadState();
 
   if (!state) {
-    const supply = await totalSupply();
-    state = { lastBlock: head - FIRST_RUN_LOOKBACK, tierCounts: await rebuildTierCounts(supply), posted: [] };
-    console.log(`first run: starting at block ${state.lastBlock}, ${supply} zarapes already woven`);
-    saveState(state);
+    const start = START_BLOCK && START_BLOCK <= head ? START_BLOCK : head;
+    state = { lastBlock: start - 1, tierCounts: null, posted: [] };
+    console.log(`first run: starting at block ${start}`);
   }
 
   let from = Math.max(state.lastBlock + 1, head - MAX_LOOKBACK);
@@ -287,9 +342,16 @@ async function watchMode() {
 
   const mints = logs
     .filter((l) => l.topics[1] === ZERO_TOPIC)
-    .map((l) => ({ ...l, tokenId: Number(BigInt(l.topics[3])), block: Number(BigInt(l.blockNumber)) }))
+    .map(toMint)
     .filter((m) => !state.posted.includes(m.tokenId))
     .sort((a, b) => a.block - b.block || a.tokenId - b.tokenId);
+
+  if (!state.tierCounts) {
+    // Count every zarape that existed before this window; the ones in it get counted as they post.
+    const supplyNow = await totalSupply();
+    state.tierCounts = await rebuildTierCounts(supplyNow, new Set(mints.map((m) => m.tokenId)));
+    saveState(state);
+  }
 
   console.log(`blocks ${from}-${head}: ${mints.length} new mint(s)`);
   if (!mints.length) {
@@ -297,41 +359,16 @@ async function watchMode() {
     return saveState(state);
   }
 
-  const txCache = new Map();
-  const blockCache = new Map();
+  const caches = { tx: new Map(), block: new Map() };
   const supply = await totalSupply();
   let posted = 0;
 
   for (const m of mints) {
     if (posted >= MAX_POSTS_PER_RUN) break; // the rest go out next run
 
-    // Mints land on a relay first and are forwarded to the buyer in the same tx.
-    const forward = logs.find((l) => l.transactionHash === m.transactionHash && l.topics[1] !== ZERO_TOPIC && Number(BigInt(l.topics[3])) === m.tokenId);
-    const collector = topicToAddress((forward || m).topics[2]);
-
-    if (!txCache.has(m.transactionHash)) {
-      const tx = await rpc('eth_getTransactionByHash', [m.transactionHash]);
-      const count = mints.filter((x) => x.transactionHash === m.transactionHash).length;
-      txCache.set(m.transactionHash, { value: BigInt(tx.value), count });
-    }
-    if (!blockCache.has(m.block)) {
-      const b = await rpc('eth_getBlockByNumber', [hex(m.block), false]);
-      blockCache.set(m.block, Number(BigInt(b.timestamp)));
-    }
-    const { value, count } = txCache.get(m.transactionHash);
-
-    const meta = await getMetadata(m.tokenId);
-    const tier = attrs(meta).map.Tier;
+    const tier = attrs(await getMetadata(m.tokenId)).map.Tier;
     const tierCount = tier ? (state.tierCounts[tier] || 0) + 1 : null;
-    const holdings = await balanceOf(collector);
-
-    const post = buildPost({
-      tokenId: m.tokenId, meta, collector, holdings,
-      pricePaid: value / BigInt(count), supply, tierCount,
-      txHash: m.transactionHash, timestamp: blockCache.get(m.block), test: false,
-    });
-    await send(post, renderPng(meta));
-    console.log(`posted #${m.tokenId}`);
+    await postMint(m, logs, tierCount, supply, caches);
 
     if (tier) state.tierCounts[tier] = tierCount;
     state.posted = [...state.posted, m.tokenId].slice(-500);
@@ -347,10 +384,10 @@ async function watchMode() {
   }
 }
 
-export { buildPost, renderPng, decodeDataUri, colorFor, watchMode, testMode };
+export { buildPost, renderPng, decodeDataUri, colorFor, watchMode, testMode, repostMode };
 
 if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
-  (TEST_TOKEN ? testMode() : watchMode()).catch((err) => {
+  (REPOST_TOKEN ? repostMode() : TEST_TOKEN ? testMode() : watchMode()).catch((err) => {
     console.error(err);
     process.exit(1);
   });
