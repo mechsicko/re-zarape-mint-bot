@@ -1,0 +1,78 @@
+name: re:zarape mint alerts
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'   # GitHub runs this roughly every 5 minutes (often a little later)
+  workflow_dispatch:
+    inputs:
+      test_token_id:
+        description: 'Preview one zarape by token id (leave empty for a normal check)'
+        required: false
+        default: ''
+      send_test:
+        description: 'Also post that preview to Discord'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: write   # lets the keep-alive step re-enable this schedule
+
+concurrency:
+  group: zarape-mints
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Restore state
+        if: ${{ !inputs.test_token_id }}
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: zarape-state-${{ github.run_id }}
+          restore-keys: zarape-state-
+
+      - name: Check for new mints
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          BASE_RPC_URL: ${{ secrets.BASE_RPC_URL }}
+          TEST_TOKEN_ID: ${{ inputs.test_token_id }}
+          SEND_TEST: ${{ inputs.send_test }}
+        run: node mint-alert.mjs
+
+      - name: Save state
+        if: ${{ always() && !inputs.test_token_id && hashFiles('state/state.json') != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: zarape-state-${{ github.run_id }}
+
+      - name: Upload preview
+        if: ${{ inputs.test_token_id }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: zarape-preview
+          path: out
+
+      # GitHub pauses schedules in public repos after 60 days without activity.
+      # Re-enabling once a week keeps the alerts running.
+      - name: Keep schedule alive
+        if: ${{ github.event_name == 'schedule' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$(date -u +%u%H)" = "100" ]; then   # Mondays, 00:00-00:59 UTC
+            gh api -X PUT "repos/${{ github.repository }}/actions/workflows/mint-alerts.yml/enable"
+          fi
