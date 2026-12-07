@@ -24,6 +24,8 @@ const REPOST_TOKEN = (process.env.REPOST_TOKEN_ID || '').trim();
 const CONFIRMATIONS = 2;
 const MAX_POSTS_PER_RUN = 25;
 const IMAGE_WIDTH = 800;           // 1200x2000 art -> 800x1333 PNG
+const BATCH_IMAGE_WIDTH = 600;     // smaller for the batch grid, keeps 4 images well under Discord's upload cap
+const BATCH_CHUNK = 4;             // Discord shows at most 4 images as one grid
 const SIGNATURE_GREEN = 0x649685;
 
 const TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
@@ -90,9 +92,9 @@ function attrs(meta) {
   return { map, traits };
 }
 
-function renderPng(meta) {
+function renderPng(meta, width = IMAGE_WIDTH) {
   const svg = decodeDataUri(meta.image);
-  const resvg = new Resvg(svg, { fitTo: { mode: 'width', value: IMAGE_WIDTH } });
+  const resvg = new Resvg(svg, { fitTo: { mode: 'width', value: width } });
   return resvg.render().asPng();
 }
 
@@ -190,6 +192,7 @@ function buildPost({ tokenId, meta, collector, holdings, pricePaid, supply, tier
 
   return {
     file,
+    files: [file],
     payload: {
       username: 're:zarape',
       allowed_mentions: { parse: [] },
@@ -199,10 +202,90 @@ function buildPost({ tokenId, meta, collector, holdings, pricePaid, supply, tier
   };
 }
 
-async function send({ file, payload }, png) {
+// One post for several zarapes woven in the same transaction (up to BATCH_CHUNK per post).
+// Discord shows up to 4 embeds that share a url as one image grid, so the first embed carries
+// the summary and each zarape's line, and the art of every zarape fills the grid.
+// items: [{ tokenId, meta, tierCount }]
+function buildBatchPost({ items, collector, holdings, pricePaidEach, batchSize, supply, txHash, timestamp, part = 1, parts = 1, test }) {
+  const first = attrs(items[0].meta).map;
+  const hour = first['Hour (Mexico City)'];
+  const moment = [
+    hour != null ? `at ${String(hour).padStart(2, '0')}:00 in Mexico City` : null,
+    first.Weekday ? `on a ${first.Weekday}` : null,
+  ].filter(Boolean).join(' ');
+  const totalPaid = pricePaidEach != null && pricePaidEach !== 0n ? pricePaidEach * BigInt(batchSize) : null;
+
+  const lines = [
+    `woven together for [${short(collector)}](https://basescan.org/address/${collector})${moment ? ' ' + moment : ''}.`,
+    [`${batchSize} zarapes in one weave`, formatEth(totalPaid) && `${formatEth(totalPaid)} total`].filter(Boolean).join(' · ') + '.',
+    parts > 1 ? `\n*part ${part} of ${parts}*` : null,
+  ].filter(Boolean);
+
+  const zarapeFields = items.map(({ tokenId, meta, tierCount }) => {
+    const { map, traits } = attrs(meta);
+    const look = [
+      map.Style,
+      map.Center && `${String(map.Center).toLowerCase()} center`,
+      map.Thread && `${map.Thread} thread`,
+      map.Colorway && map.Colorway !== 'None' && map.Colorway,
+    ].filter(Boolean).join(' · ');
+    const rank = map.Tier && tierCount ? `${ordinal(tierCount)} ${map.Tier} woven` : null;
+    return {
+      name: `#${tokenId}${map.Tier ? ` · ${map.Tier}` : ''}`,
+      value: [look, rank, traits.length ? `*${traits.join(' · ')}*` : null, `[opensea](https://opensea.io/item/base/${CONTRACT}/${tokenId})`]
+        .filter(Boolean).join('\n').slice(0, 1024),
+      inline: false,
+    };
+  });
+
+  const ids = items.map((i) => i.tokenId);
+  const fields = [
+    ...zarapeFields,
+    {
+      name: 'collector',
+      value: `[${short(collector)}](https://opensea.io/${collector})\nholds ${holdings} zarape${holdings === 1 ? '' : 's'}`,
+      inline: true,
+    },
+    {
+      name: 'mint',
+      value: [formatEth(pricePaidEach) && `${formatEth(pricePaidEach)} each`, supply ? `#${Math.min(...ids)}–${Math.max(...ids)} of ${supply} woven` : null]
+        .filter(Boolean).join('\n') || `#${Math.min(...ids)}–${Math.max(...ids)}`,
+      inline: true,
+    },
+    txHash && { name: 'links', value: `[tx](https://basescan.org/tx/${txHash})`, inline: true },
+  ].filter(Boolean);
+
+  const files = items.map((i) => `re-zarape-${i.tokenId}.png`);
+  const groupUrl = txHash ? `https://basescan.org/tx/${txHash}` : `https://opensea.io/collection/${OPENSEA_SLUG}`;
+  const main = {
+    title: `${batchSize} re:zarapes just got woven${parts > 1 ? ` (${part}/${parts})` : ''}`,
+    url: groupUrl,
+    description: lines.join('\n'),
+    color: colorFor(first.Thread),
+    fields,
+    image: { url: `attachment://${files[0]}` },
+    footer: { text: test ? 're:zarape · test preview' : 're:zarape · woven onchain on base' },
+    timestamp: new Date((timestamp || Date.now() / 1000) * 1000).toISOString(),
+  };
+  const gallery = files.slice(1).map((f) => ({ url: groupUrl, image: { url: `attachment://${f}` } }));
+
+  return {
+    file: files[0],
+    files,
+    payload: {
+      username: 're:zarape',
+      allowed_mentions: { parse: [] },
+      embeds: [main, ...gallery],
+      attachments: files.map((filename, id) => ({ id, filename })),
+    },
+  };
+}
+
+// pngs: one PNG buffer per entry in post.files, same order.
+async function send({ files, payload }, pngs) {
   const form = new FormData();
   form.append('payload_json', JSON.stringify(payload));
-  form.append('files[0]', new Blob([png], { type: 'image/png' }), file);
+  files.forEach((name, i) => form.append(`files[${i}]`, new Blob([pngs[i]], { type: 'image/png' }), name));
   const url = WEBHOOK + (WEBHOOK.includes('?') ? '&' : '?') + 'wait=true';
   for (let attempt = 0; attempt < 5; attempt++) {
     const res = await fetch(url, { method: 'POST', body: form });
@@ -217,11 +300,11 @@ async function send({ file, payload }, png) {
   throw new Error('discord webhook kept rate-limiting');
 }
 
-function writePreview({ file, payload }, png) {
+function writePreview({ files, payload }, pngs) {
   fs.mkdirSync(OUT_DIR, { recursive: true });
-  fs.writeFileSync(path.join(OUT_DIR, file), png);
-  fs.writeFileSync(path.join(OUT_DIR, file.replace('.png', '.json')), JSON.stringify(payload, null, 2));
-  console.log(`preview written to ${OUT_DIR}/${file}`);
+  files.forEach((name, i) => fs.writeFileSync(path.join(OUT_DIR, name), pngs[i]));
+  fs.writeFileSync(path.join(OUT_DIR, files[0].replace('.png', '.json')), JSON.stringify(payload, null, 2));
+  console.log(`preview written to ${OUT_DIR}/${files.join(', ')}`);
 }
 
 // ---------- state ----------
@@ -254,52 +337,107 @@ async function rebuildTierCounts(upTo, skip = new Set()) {
 
 // ---------- modes ----------
 
-async function testMode() {
-  const tokenId = Number(TEST_TOKEN);
-  const meta = await getMetadata(tokenId);
-  const collector = await ownerOf(tokenId);
-  const [holdings, supply] = await Promise.all([balanceOf(collector), totalSupply()]);
-  const post = buildPost({ tokenId, meta, collector, holdings, pricePaid: null, supply, tierCount: null, txHash: null, timestamp: null, test: true });
-  const png = renderPng(meta);
-  writePreview(post, png);
-  if (SEND_TEST) {
-    if (!WEBHOOK) throw new Error('DISCORD_WEBHOOK_URL secret is not set');
-    await send(post, png);
-    console.log(`sent test post for #${tokenId}`);
-  }
+const toMint = (l) => ({ ...l, tokenId: Number(BigInt(l.topics[3])), block: Number(BigInt(l.blockNumber)) });
+
+// Mints land on a relay first and are forwarded to the buyer in the same tx.
+function collectorFor(m, logs) {
+  const forward = logs.find((l) => l.transactionHash === m.transactionHash && l.topics[1] !== ZERO_TOPIC && Number(BigInt(l.topics[3])) === m.tokenId);
+  return topicToAddress((forward || m).topics[2]);
 }
 
-// Builds and sends the real post for one mint log. `logs` must include the mint tx's other
-// Transfer logs (to find the buyer the relay forwarded to) and its other mints (to split the price).
-async function postMint(m, logs, tierCount, supply, caches) {
-  const forward = logs.find((l) => l.transactionHash === m.transactionHash && l.topics[1] !== ZERO_TOPIC && Number(BigInt(l.topics[3])) === m.tokenId);
-  const collector = topicToAddress((forward || m).topics[2]);
+// Every mint in the same tx, in token order. `logs` must hold all Transfer logs of that tx.
+const txMints = (txHash, logs) => logs
+  .filter((l) => l.transactionHash === txHash && l.topics[1] === ZERO_TOPIC)
+  .map(toMint)
+  .sort((a, b) => a.tokenId - b.tokenId);
 
+async function txFacts(m, logs, caches) {
   if (!caches.tx.has(m.transactionHash)) {
     const tx = await rpc('eth_getTransactionByHash', [m.transactionHash]);
-    const count = logs.filter((l) => l.transactionHash === m.transactionHash && l.topics[1] === ZERO_TOPIC).length || 1;
-    caches.tx.set(m.transactionHash, { value: BigInt(tx.value), count });
+    caches.tx.set(m.transactionHash, { value: BigInt(tx.value), count: txMints(m.transactionHash, logs).length || 1 });
   }
   if (!caches.block.has(m.block)) {
     const b = await rpc('eth_getBlockByNumber', [hex(m.block), false]);
     caches.block.set(m.block, Number(BigInt(b.timestamp)));
   }
-  const { value, count } = caches.tx.get(m.transactionHash);
-
-  const meta = await getMetadata(m.tokenId);
-  const holdings = await balanceOf(collector);
-  const post = buildPost({
-    tokenId: m.tokenId, meta, collector, holdings,
-    pricePaid: value / BigInt(count), supply, tierCount,
-    txHash: m.transactionHash, timestamp: caches.block.get(m.block), test: false,
-  });
-  await send(post, renderPng(meta));
-  console.log(`posted #${m.tokenId}`);
+  return { ...caches.tx.get(m.transactionHash), timestamp: caches.block.get(m.block) };
 }
 
-const toMint = (l) => ({ ...l, tokenId: Number(BigInt(l.topics[3])), block: Number(BigInt(l.blockNumber)) });
+// Splits mints into the posts they belong in: a lone mint is one post; a tx with several mints
+// becomes batch posts of up to BATCH_CHUNK, numbered by their place in the whole batch.
+function planPosts(mints, logs) {
+  const plans = [];
+  const seenTx = new Set();
+  for (const m of mints) {
+    if (seenTx.has(m.transactionHash)) continue;
+    seenTx.add(m.transactionHash);
+    const all = txMints(m.transactionHash, logs);
+    const wanted = new Set(mints.filter((x) => x.transactionHash === m.transactionHash).map((x) => x.tokenId));
+    if (all.length <= 1) { plans.push({ kind: 'single', mints: [m], batchSize: 1 }); continue; }
+    const parts = Math.ceil(all.length / BATCH_CHUNK);
+    for (let p = 0; p < parts; p++) {
+      const chunk = all.slice(p * BATCH_CHUNK, (p + 1) * BATCH_CHUNK).filter((x) => wanted.has(x.tokenId));
+      if (chunk.length) plans.push({ kind: 'batch', mints: chunk, batchSize: all.length, part: p + 1, parts });
+    }
+  }
+  return plans;
+}
 
-// Posts one already-minted zarape exactly like a live mint (for a mint the bot missed).
+// Builds and sends one planned post. nextTierCount(tier) returns that tier's running count
+// for the next zarape (and records it).
+async function sendPlan(plan, logs, nextTierCount, supply, caches, test = false) {
+  const lead = plan.mints[0];
+  const collector = collectorFor(lead, logs);
+  const { value, count, timestamp } = await txFacts(lead, logs, caches);
+  const pricePaidEach = value / BigInt(count);
+  const holdings = await balanceOf(collector);
+
+  const items = [];
+  for (const m of plan.mints) {
+    const meta = await getMetadata(m.tokenId);
+    const tier = attrs(meta).map.Tier;
+    items.push({ tokenId: m.tokenId, meta, tierCount: tier ? nextTierCount(tier) : null });
+  }
+
+  if (plan.kind === 'single') {
+    const { tokenId, meta, tierCount } = items[0];
+    const post = buildPost({ tokenId, meta, collector, holdings, pricePaid: pricePaidEach, supply, tierCount, txHash: lead.transactionHash, timestamp, test });
+    await send(post, [renderPng(meta)]);
+  } else {
+    const post = buildBatchPost({
+      items, collector, holdings, pricePaidEach, batchSize: plan.batchSize, supply,
+      txHash: lead.transactionHash, timestamp, part: plan.part, parts: plan.parts, test,
+    });
+    await send(post, items.map((i) => renderPng(i.meta, BATCH_IMAGE_WIDTH)));
+  }
+  console.log(`posted ${plan.kind === 'batch' ? `batch (${plan.part}/${plan.parts}) ` : ''}#${plan.mints.map((m) => m.tokenId).join(', #')}`);
+}
+
+// Preview: one token id, or several comma-separated ids to preview a batch post.
+async function testMode() {
+  const ids = TEST_TOKEN.split(',').map((x) => Number(x.trim())).filter(Boolean);
+  const metas = await Promise.all(ids.map((id) => getMetadata(id)));
+  const collector = await ownerOf(ids[0]);
+  const [holdings, supply] = await Promise.all([balanceOf(collector), totalSupply()]);
+  let post, pngs;
+  if (ids.length === 1) {
+    post = buildPost({ tokenId: ids[0], meta: metas[0], collector, holdings, pricePaid: null, supply, tierCount: null, txHash: null, timestamp: null, test: true });
+    pngs = [renderPng(metas[0])];
+  } else {
+    const items = ids.slice(0, BATCH_CHUNK).map((tokenId, i) => ({ tokenId, meta: metas[i], tierCount: null }));
+    post = buildBatchPost({ items, collector, holdings, pricePaidEach: null, batchSize: ids.length, supply, txHash: null, timestamp: null, part: 1, parts: Math.ceil(ids.length / BATCH_CHUNK), test: true });
+    pngs = items.map((i) => renderPng(i.meta, BATCH_IMAGE_WIDTH));
+  }
+  writePreview(post, pngs);
+  if (SEND_TEST) {
+    if (!WEBHOOK) throw new Error('DISCORD_WEBHOOK_URL secret is not set');
+    await send(post, pngs);
+    console.log(`sent test post for #${ids.join(', #')}`);
+  }
+}
+
+// Posts a mint the bot missed exactly like a live one. If that token was part of a batch,
+// the whole batch is posted.
 async function repostMode() {
   if (!WEBHOOK) throw new Error('DISCORD_WEBHOOK_URL secret is not set');
   const tokenId = Number(REPOST_TOKEN);
@@ -313,17 +451,25 @@ async function repostMode() {
   if (!mintLog) throw new Error(`no mint found for #${tokenId} in the last ~7 days`);
 
   const receipt = await rpc('eth_getTransactionReceipt', [mintLog.transactionHash]);
-  const txLogs = receipt.logs.filter((l) => l.address.toLowerCase() === CONTRACT && l.topics[0] === TRANSFER_TOPIC);
+  const txLogs = receipt.logs
+    .filter((l) => l.address.toLowerCase() === CONTRACT && l.topics[0] === TRANSFER_TOPIC)
+    .map((l) => ({ ...l, blockNumber: l.blockNumber || mintLog.blockNumber, transactionHash: l.transactionHash || mintLog.transactionHash }));
+  const mints = txMints(mintLog.transactionHash, txLogs);
 
-  const tier = attrs(await getMetadata(tokenId)).map.Tier;
-  const before = await rebuildTierCounts(tokenId - 1);
-  const tierCount = tier ? (before[tier] || 0) + 1 : null;
-
-  await postMint(toMint(mintLog), txLogs, tierCount, await totalSupply(), { tx: new Map(), block: new Map() });
+  const counts = await rebuildTierCounts(Math.min(...mints.map((m) => m.tokenId)) - 1);
+  const nextTierCount = (tier) => (counts[tier] = (counts[tier] || 0) + 1);
+  const supply = await totalSupply();
+  const caches = { tx: new Map(), block: new Map() };
+  for (const plan of planPosts(mints, txLogs)) {
+    await sendPlan(plan, txLogs, nextTierCount, supply, caches);
+    await sleep(1200);
+  }
 }
 
-async function watchMode({ startBlock = START_BLOCK, maxPosts = MAX_POSTS_PER_RUN } = {}) {
+// maxZarapes caps how many zarapes one run posts (renders); the rest go out next run.
+async function watchMode({ startBlock = START_BLOCK, maxZarapes, maxPosts } = {}) {
   if (!WEBHOOK) throw new Error('DISCORD_WEBHOOK_URL secret is not set');
+  const budget = maxZarapes ?? maxPosts ?? MAX_POSTS_PER_RUN;
 
   const head = Number(BigInt(await rpc('eth_blockNumber', []))) - CONFIRMATIONS;
   let state = await loadState();
@@ -365,30 +511,29 @@ async function watchMode({ startBlock = START_BLOCK, maxPosts = MAX_POSTS_PER_RU
 
   const caches = { tx: new Map(), block: new Map() };
   const supply = await totalSupply();
-  let posted = 0;
+  let done = 0;
 
-  for (const m of mints) {
-    if (posted >= maxPosts) break; // the rest go out next run
+  for (const plan of planPosts(mints, logs)) {
+    if (done > 0 && done + plan.mints.length > budget) break; // the rest go out next run
 
-    const tier = attrs(await getMetadata(m.tokenId)).map.Tier;
-    const tierCount = tier ? (state.tierCounts[tier] || 0) + 1 : null;
-    await postMint(m, logs, tierCount, supply, caches);
+    const counts = { ...state.tierCounts };
+    await sendPlan(plan, logs, (tier) => (counts[tier] = (counts[tier] || 0) + 1), supply, caches);
 
-    if (tier) state.tierCounts[tier] = tierCount;
-    state.posted = [...state.posted, m.tokenId].slice(-500);
-    state.lastBlock = m.block - 1; // re-scan this block next time; `posted` prevents repeats
+    state.tierCounts = counts;
+    state.posted = [...state.posted, ...plan.mints.map((m) => m.tokenId)].slice(-500);
+    state.lastBlock = Math.min(...plan.mints.map((m) => m.block)) - 1; // re-scan from here; `posted` prevents repeats
     await saveState(state);
-    posted++;
+    done += plan.mints.length;
     await sleep(1200);
   }
 
-  if (posted === mints.length) {
+  if (done === mints.length) {
     state.lastBlock = head;
     await saveState(state);
   }
 }
 
-export { buildPost, renderPng, decodeDataUri, colorFor, watchMode, testMode, repostMode, useStateStore };
+export { buildPost, buildBatchPost, planPosts, renderPng, decodeDataUri, colorFor, watchMode, testMode, repostMode, useStateStore };
 
 if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
   (REPOST_TOKEN ? repostMode() : TEST_TOKEN ? testMode() : watchMode()).catch((err) => {
