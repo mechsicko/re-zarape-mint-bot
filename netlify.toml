@@ -1,0 +1,8 @@
+[build]
+  publish = "public"
+  command = "echo no build step"
+
+[functions]
+  node_bundler = "esbuild"
+  # resvg ships a native binary for each platform; let Netlify install it instead of bundling it.
+  external_node_modules = ["@resvg/resvg-js"]

@@ -226,13 +226,17 @@ function writePreview({ file, payload }, png) {
 
 // ---------- state ----------
 
-function loadState() {
-  try { return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')); } catch { return null; }
-}
-function saveState(state) {
-  fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
-  fs.writeFileSync(STATE_FILE, JSON.stringify(state));
-}
+// State lives in a local file by default (GitHub Actions cache); Netlify swaps in Blobs.
+let stateStore = {
+  load: async () => { try { return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')); } catch { return null; } },
+  save: async (state) => {
+    fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
+    fs.writeFileSync(STATE_FILE, JSON.stringify(state));
+  },
+};
+function useStateStore(store) { stateStore = store; }
+const loadState = () => stateStore.load();
+const saveState = (state) => stateStore.save(state);
 
 async function rebuildTierCounts(upTo, skip = new Set()) {
   const counts = {};
@@ -318,14 +322,14 @@ async function repostMode() {
   await postMint(toMint(mintLog), txLogs, tierCount, await totalSupply(), { tx: new Map(), block: new Map() });
 }
 
-async function watchMode() {
+async function watchMode({ startBlock = START_BLOCK, maxPosts = MAX_POSTS_PER_RUN } = {}) {
   if (!WEBHOOK) throw new Error('DISCORD_WEBHOOK_URL secret is not set');
 
   const head = Number(BigInt(await rpc('eth_blockNumber', []))) - CONFIRMATIONS;
-  let state = loadState();
+  let state = await loadState();
 
   if (!state) {
-    const start = START_BLOCK && START_BLOCK <= head ? START_BLOCK : head;
+    const start = startBlock && startBlock <= head ? startBlock : head;
     state = { lastBlock: start - 1, tierCounts: null, posted: [] };
     console.log(`first run: starting at block ${start}`);
   }
@@ -350,13 +354,13 @@ async function watchMode() {
     // Count every zarape that existed before this window; the ones in it get counted as they post.
     const supplyNow = await totalSupply();
     state.tierCounts = await rebuildTierCounts(supplyNow, new Set(mints.map((m) => m.tokenId)));
-    saveState(state);
+    await saveState(state);
   }
 
   console.log(`blocks ${from}-${head}: ${mints.length} new mint(s)`);
   if (!mints.length) {
     state.lastBlock = head;
-    return saveState(state);
+    return await saveState(state);
   }
 
   const caches = { tx: new Map(), block: new Map() };
@@ -364,7 +368,7 @@ async function watchMode() {
   let posted = 0;
 
   for (const m of mints) {
-    if (posted >= MAX_POSTS_PER_RUN) break; // the rest go out next run
+    if (posted >= maxPosts) break; // the rest go out next run
 
     const tier = attrs(await getMetadata(m.tokenId)).map.Tier;
     const tierCount = tier ? (state.tierCounts[tier] || 0) + 1 : null;
@@ -373,18 +377,18 @@ async function watchMode() {
     if (tier) state.tierCounts[tier] = tierCount;
     state.posted = [...state.posted, m.tokenId].slice(-500);
     state.lastBlock = m.block - 1; // re-scan this block next time; `posted` prevents repeats
-    saveState(state);
+    await saveState(state);
     posted++;
     await sleep(1200);
   }
 
   if (posted === mints.length) {
     state.lastBlock = head;
-    saveState(state);
+    await saveState(state);
   }
 }
 
-export { buildPost, renderPng, decodeDataUri, colorFor, watchMode, testMode, repostMode };
+export { buildPost, renderPng, decodeDataUri, colorFor, watchMode, testMode, repostMode, useStateStore };
 
 if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
   (REPOST_TOKEN ? repostMode() : TEST_TOKEN ? testMode() : watchMode()).catch((err) => {
