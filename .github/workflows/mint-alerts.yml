@@ -13,6 +13,10 @@ on:
         description: 'Also post that preview to Discord'
         type: boolean
         default: false
+      repost_token_id:
+        description: 'Post a mint the bot missed, as a normal mint post (token id)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -37,7 +41,7 @@ jobs:
       - run: npm ci
 
       - name: Restore state
-        if: ${{ !inputs.test_token_id }}
+        if: ${{ !inputs.test_token_id && !inputs.repost_token_id }}
         uses: actions/cache/restore@v4
         with:
           path: state
@@ -50,10 +54,12 @@ jobs:
           BASE_RPC_URL: ${{ secrets.BASE_RPC_URL }}
           TEST_TOKEN_ID: ${{ inputs.test_token_id }}
           SEND_TEST: ${{ inputs.send_test }}
+          REPOST_TOKEN_ID: ${{ inputs.repost_token_id }}
+          START_BLOCK: '67152382'   # just after re:zarape #6; the first automatic check starts here
         run: node mint-alert.mjs
 
       - name: Save state
-        if: ${{ always() && !inputs.test_token_id && hashFiles('state/state.json') != '' }}
+        if: ${{ always() && !inputs.test_token_id && !inputs.repost_token_id && hashFiles('state/state.json') != '' }}
         uses: actions/cache/save@v4
         with:
           path: state
