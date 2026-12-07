@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       test_token_id:
-        description: 'Preview one zarape by token id'
+        description: 'Preview a zarape by token id, or several like 3,4,5 to preview a batch post'
         required: false
         default: ''
       send_test:
@@ -15,7 +15,7 @@ on:
         type: boolean
         default: false
       repost_token_id:
-        description: 'Post a mint the bot missed, as a normal mint post (token id)'
+        description: 'Post a mint the bot missed, like a live post (token id; a batch posts whole)'
         required: false
         default: ''
 
