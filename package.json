@@ -1,0 +1,15 @@
+{
+  "name": "re-zarape-mint-bot",
+  "version": "1.0.0",
+  "description": "Posts each new re:zarape mint to Discord with its own art and stats",
+  "main": "mint-alert.mjs",
+  "scripts": {
+    "start": "node mint-alert.mjs"
+  },
+  "license": "UNLICENSED",
+  "dependencies": {
+    "@resvg/resvg-js": "^2.6.2"
+  },
+  "private": true,
+  "type": "module"
+}
